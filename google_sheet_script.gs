@@ -14,6 +14,8 @@
  * С версии 0.6: «Город Мелстроев». У каждого аккаунта есть дом: номер участка, вид дома и счётчик гостей
  * лежат на листе «users» (столбцы «plot», «look», «visits»), а обстановка дома и «Мой говорящий Мел» —
  * на листе «saves» (столбцы «rev6», «data6»). Новые столбцы скрипт добавляет сам.
+ * С версии 0.7: голосования (листы «polls» и «votes»), подарки создателя игры (столбец «gift» на листе «users»),
+ * сообщения «всем игрокам» (на листе «support», номер игрока «*») и правка чужих уровней из админки.
  *   • Пароли игроков в таблицу не попадают: игра присылает только их SHA-256, а на листе «users»
  *     хранится хеш от этого хеша с «солью». Узнать пароль по таблице нельзя.
  *   • Админка (MelNyamAdmin.exe) работает только с паролем админки. Его создаёт функция
@@ -26,10 +28,14 @@
  *   • чтобы заблокировать игрока, впиши любой символ в столбец «banned» на листе «users».
  */
 var SALT = 'mel-nyam/v2/4eKywka';   // тот же, что в игре (src/g_online.inc)
-var PROTO = 6;                      // что умеет этот скрипт: 2 — рекорды и уровни (V0.2, V0.3), 4 — ещё и аккаунты (V0.4), 5 — сохранения, поддержка, значки (V0.5)
+var PROTO = 7;                      // что умеет этот скрипт: 2 — рекорды и уровни (V0.2, V0.3), 4 — ещё и аккаунты (V0.4), 5 — сохранения, поддержка, значки (V0.5)
 var SAVE_MAX = 6000;                // самое длинное сохранение игрока, символов
 var HOME_MAX = 3000;                // самое длинное сохранение дома и говорящего Мела (V0.6), символов
 var CITY_PAGE = 400;                // сколько домов города отдаётся за один запрос
+var POLL_OPTS = 8;                  // самое большое число вариантов ответа в голосовании (V0.7)
+var POLL_SHOW_DAYS = 3;             // сколько дней законченное голосование ещё видно игрокам
+var BC_DAYS = 30;                   // сколько дней игроки видят сообщение «всем игрокам»
+var BC_KEEP = 5;                    // ...и сколько последних таких сообщений
 var MSG_LEN = 300;                  // самое длинное сообщение в поддержку, символов
 var MSG_PER_MIN = 4;                // сообщений в поддержку от одного игрока за минуту
 var MSG_PER_6H = 40;                // ...и за шесть часов
@@ -73,6 +79,8 @@ function handleGet_(p) {
   if (a === 'city') return city_(parseInt(p.o, 10) || 0);
   if (a === 'house') return house_(parseInt(p.n, 10) || 0, String(p.u || ''));
   if (a === 'load6') return load6_(String(p.u || ''), String(p.t || ''));
+  if (a === 'poll') return poll_(String(p.u || ''), String(p.t || ''));
+  if (a === 'gift') return gift_(String(p.u || ''), String(p.t || ''));
   if (a === 'chat') return chat_(String(p.u || ''), String(p.k || ''), parseInt(p.after, 10) || 0, String(p.peek || '') === '1');
   if (a === 'time') return 'ok\t' + Math.floor(Date.now() / 1000);
   if (a === 'ping' || a === '') return 'ok\tmel-nyam\t' + PROTO;
@@ -93,6 +101,7 @@ function handlePost_(body) {
   if (f[0] === 'save') return save_(f);
   if (f[0] === 'save6') return save6_(f);
   if (f[0] === 'msg') return msg_(f);
+  if (f[0] === 'vote') return vote_(f);
   if (f[0] === 'adm') return adm_(f);
   return 'err\tunknown';
 }
@@ -112,9 +121,11 @@ function sheet_(name, header, textCols) {
 function recSheet_() { return sheet_('records', ['level', 'uid', 'nick', 'stars', 'ticks', 'replay', 'date'], ['A:C', 'F:F']); }
 function lvlSheet_() { return sheet_('levels', ['id', 'uid', 'author', 'name', 'stars', 'bg', 'plays', 'date', 'hidden', 'data', 'replay'], ['B:D', 'I:K']); }
 function userSheet_() {
-  return sheet_('users', ['uid', 'nick', 'key', 'salt', 'hash', 'tokens', 'created', 'seen', 'where', 'ver', 'platform', 'banned', 'note', 'badge', 'plot', 'look', 'visits'], ['A:F', 'I:I', 'L:M']);
+  return sheet_('users', ['uid', 'nick', 'key', 'salt', 'hash', 'tokens', 'created', 'seen', 'where', 'ver', 'platform', 'banned', 'note', 'badge', 'plot', 'look', 'visits', 'gift'], ['A:F', 'I:I', 'L:M', 'R:R']);
 }
 function saveSheet_() { return sheet_('saves', ['uid', 'rev', 'date', 'data', 'rev6', 'data6'], ['A:A', 'D:D', 'F:F']); }
+function pollSheet_() { return sheet_('polls', ['id', 'question', 'options', 'max', 'start', 'end', 'live'], ['B:C']); }
+function voteSheet_() { return sheet_('votes', ['key', 'poll', 'uid', 'nick', 'picks', 'date'], ['A:E']); }
 function supSheet_() { return sheet_('support', ['id', 'uid', 'nick', 'who', 'text', 'date', 'seen', 'key'], ['B:E', 'G:H']); }
 function findRow_(sh, col, key) {    // номер первой строки, где в этом столбце стоит key, или 0
   var n = sh.getLastRow() - 1;
@@ -355,12 +366,12 @@ function kList_(sort, off) { return 'list:' + gen_() + ':' + sort + ':' + off; }
 
 /* ---------------------------------------------------------------- V0.4: игроки */
 function users_(sh) {
-  var v = rows_(sh, 17), U = { byUid: {}, byKey: {}, list: [] };
+  var v = rows_(sh, 18), U = { byUid: {}, byKey: {}, list: [] };
   for (var i = 0; i < v.length; i++) {
     var u = { row: i + 2, uid: String(v[i][0]), nick: String(v[i][1]), key: String(v[i][2]), salt: String(v[i][3]), hash: String(v[i][4]),
               tokens: String(v[i][5]) ? String(v[i][5]).split(',') : [], created: v[i][6], seen: v[i][7], where: String(v[i][8]),
               ver: Number(v[i][9]) || 0, pf: Number(v[i][10]) || 0, banned: String(v[i][11]) !== '', note: String(v[i][12]), badge: Number(v[i][13]) || 0,
-              plot: Number(v[i][14]) || 0, look: String(v[i][15]), visits: Number(v[i][16]) || 0 };
+              plot: Number(v[i][14]) || 0, look: String(v[i][15]), visits: Number(v[i][16]) || 0, gift: String(v[i][17] === undefined ? '' : v[i][17]) };
     if (!u.uid) continue;
     U.byUid[u.uid] = u; U.list.push(u);
     if (u.hash && u.key) U.byKey[u.key] = u;
@@ -506,7 +517,8 @@ function hb_(p) {                    // a=hb, u — номер игрока, t �
       if (String(sh.getRange(u.row, 1).getValue()) === uid) sh.getRange(u.row, 8, 1, 4).setValues([[new Date(), w, v, pf]]);
     } catch (e) {}
   }
-  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0);      // время, непрочитанные ответы поддержки, значок
+  // время, непрочитанные ответы поддержки, значок; V0.7: номер подарка создателя, номер последнего сообщения «всем игрокам», метка голосования
+  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0) + '\t' + (nick ? giftOf_(u).n : 0) + '\t' + stamp_('BC_LAST') + '\t' + stamp_('POLL_STAMP');
 }
 
 /* ---------------------------------------------------------------- V0.5: прогресс в аккаунте */
@@ -680,10 +692,12 @@ function chat_(uid, key, after, peek) {    // сообщения перепис�
   var U = usersSafe_(), sh = supSheet_(), rows = rows_(sh, 8), who = supWho_(U, uid, key, rows), out = [], seen = [], i;
   if (who === 'ban') return 'err\tban';
   if (!who) return 'err\tauth';
+  var bc = {}, bn = 0, nowS = Math.floor(Date.now() / 1000);                          // V0.7: последние сообщения «всем игрокам» видны в каждой переписке
+  for (i = rows.length - 1; i >= 0 && bn < BC_KEEP; i--) if (String(rows[i][1]) === '*' && nowS - ts_(rows[i][5]) <= BC_DAYS * 86400) { bc[i] = 1; bn++; }
   for (i = 0; i < rows.length; i++) {
-    if (String(rows[i][1]) !== uid) continue;
+    if (String(rows[i][1]) !== uid && !bc[i]) continue;
     var id = Number(rows[i][0]) || 0, w = String(rows[i][3]);
-    if (w === 'a' && String(rows[i][6]) === '') seen.push(i + 2);
+    if (w === 'a' && String(rows[i][6]) === '' && !bc[i]) seen.push(i + 2);
     if (id > after) out.push([id, w === 'a' ? 'a' : 'p', ts_(rows[i][5]), String(rows[i][4]).replace(/^t:/, '')].join('\t'));
   }
   if (out.length > 80) out = out.slice(-80);
@@ -709,6 +723,104 @@ function onlineNow_() {
   }
   if (keep.length !== list.length) cache.put('online', keep.join(','), 21600);
   return out;
+}
+
+/* ---------------------------------------------------------------- V0.7: метки, подарки, голосования */
+/* Метка — число, которое игры получают вместе с откликом «я здесь»: по нему игра видит, что появилось новое сообщение всем игрокам
+   или изменилось голосование, и только тогда спрашивает подробности. */
+function stamp_(name) {
+  var cache = CacheService.getScriptCache(), v = cache.get('st:' + name);
+  if (v === null || v === undefined || v === '') { v = PropertiesService.getScriptProperties().getProperty(name) || '0'; cache.put('st:' + name, String(v), 21600); }
+  return String(v);
+}
+function setStamp_(name, v) {
+  PropertiesService.getScriptProperties().setProperty(name, String(v));
+  CacheService.getScriptCache().put('st:' + name, String(v), 21600);
+}
+/* Подарок создателя игры — строка в столбце «gift» листа «users»: «номер|данные». Данные скрипт не разбирает, их пишет админка и читает игра:
+   сколько чекушек прибавить или отнять, какие скины, мебель и костюмы выданы, какие скины забраны. Номер растёт с каждой правкой. */
+function giftOf_(u) {
+  var m = /^(\d{1,9})\|(.*)$/.exec(String((u && u.gift) || ''));
+  return m ? { n: parseInt(m[1], 10), data: m[2] } : { n: 0, data: '' };
+}
+function gift_(uid, token) {         // a=gift&u=&t=: подарок своего аккаунта
+  var U = usersSafe_(), u = auth_(U, uid, token);
+  if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  var g = giftOf_(u);
+  return 'ok\t' + g.n + '\t' + g.data;
+}
+/* Голосование создаёт админка. Игроки видят самое новое: пока оно идёт и ещё POLL_SHOW_DAYS дней после конца.
+   Голосовать может только аккаунт, один раз (выбор можно изменить, пока голосование идёт). */
+function cleanPoll_(t, max) {
+  t = String(t || '').replace(/[\u0000-\u001f\u007f\u2028\u2029|]/g, ' ').replace(/\s+/g, ' ').replace(/^ | $/g, '');
+  return t.length > max ? t.substr(0, max) : t;
+}
+function pollRows_() {
+  var v = rows_(pollSheet_(), 7), out = [];
+  for (var i = 0; i < v.length; i++) {
+    var id = Number(v[i][0]) || 0;
+    if (!id) continue;
+    out.push({ row: i + 2, id: id, q: String(v[i][1]).replace(/^t:/, ''), opts: String(v[i][2]).replace(/^t:/, '').split('\n'), max: Number(v[i][3]) || 1,
+               start: ts_(v[i][4]), end: ts_(v[i][5]), live: Number(v[i][6]) === 1 });
+  }
+  return out;
+}
+function pollNow_() {                // голосование, которое сейчас видят игроки, или null
+  var all = pollRows_(), now = Math.floor(Date.now() / 1000), p = null;
+  for (var i = 0; i < all.length; i++) if (!p || all[i].id > p.id) p = all[i];
+  if (!p) return null;
+  p.over = now >= p.end; p.left = p.over ? 0 : p.end - now;
+  return p.over && now - p.end > POLL_SHOW_DAYS * 86400 ? null : p;
+}
+function pollCounts_(p) {            // сколько голосов у каждого варианта и сколько игроков проголосовало
+  var cache = CacheService.getScriptCache(), key = 'pc:' + p.id, hit = cache.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  var v = rows_(voteSheet_(), 5), c = [], n = 0, i, k;
+  for (i = 0; i < p.opts.length; i++) c.push(0);
+  for (i = 0; i < v.length; i++) {
+    if (Number(v[i][1]) !== p.id) continue;
+    n++;
+    var pk = String(v[i][4]).split(',');
+    for (k = 0; k < pk.length; k++) { var o = parseInt(pk[k], 10); if (o >= 0 && o < c.length) c[o]++; }
+  }
+  var res = { c: c, n: n };
+  cache.put(key, JSON.stringify(res), 60);
+  return res;
+}
+function poll_(uid, token) {         // a=poll&u=&t=: номер, идёт (1) или закончено (2), секунд до конца, сколько вариантов можно выбрать, видны ли итоги, проголосовало, мой выбор, вопрос; ниже варианты и голоса (-1: пока скрыты)
+  var p = pollNow_();
+  if (!p) return 'ok\t0';
+  var my = '';
+  if (/^[1-9]\d{0,9}$/.test(uid) && token && auth_(usersSafe_(), uid, token)) {
+    var vs = voteSheet_(), r = findRow_(vs, 1, p.id + ':' + uid);
+    if (r) my = String(vs.getRange(r, 5).getValue());
+  }
+  var show = p.over || p.live, cn = pollCounts_(p), out = ['ok', p.id, p.over ? 2 : 1, p.left, p.max, p.live ? 1 : 0, cn.n, my, p.q].join('\t');
+  for (var i = 0; i < p.opts.length; i++) out += '\n' + p.opts[i] + '\t' + (show ? cn.c[i] : -1);
+  return out;
+}
+function vote_(f) {                  // vote, uid, ключ, номер голосования, выбор («0,2»: номера вариантов с нуля), подпись
+  if (f.length < 6) return 'err\tformat';
+  var uid = f[1], pid = parseInt(f[3], 10) || 0, picks = f[4];
+  if (!/^[1-9]\d{0,9}$/.test(uid) || !/^\d{1,2}(,\d{1,2}){0,7}$/.test(picks)) return 'err\tformat';
+  if (sig_(['vote', uid, f[3], picks, '']) !== f[5]) return 'err\tsig';
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var U = usersSafe_(), u = auth_(U, uid, f[2]);
+    if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+    var p = pollNow_();
+    if (!p || p.id !== pid) return 'err\tnone';
+    if (p.over) return 'err\tover';
+    var pk = picks.split(','), seen = {}, i;
+    if (pk.length > p.max) return 'err\tmany';
+    for (i = 0; i < pk.length; i++) { var o = parseInt(pk[i], 10); if (o >= p.opts.length || seen[o]) return 'err\tformat'; seen[o] = 1; }
+    var sh = voteSheet_(), key = pid + ':' + uid, r = findRow_(sh, 1, key);
+    if (r) sh.getRange(r, 4, 1, 3).setValues([[u.nick, picks, new Date()]]);
+    else sh.appendRow([key, pid, uid, u.nick, picks, new Date()]);
+    CacheService.getScriptCache().remove('pc:' + pid);
+    return 'ok';
+  } finally { lock.releaseLock(); }
 }
 
 /* ---------------------------------------------------------------- V0.4: админка */
@@ -759,11 +871,20 @@ function admRun_(cmd, a1, a2, props) {
     }
     ord.sort(function (a, b) { return th[b].last - th[a].last; });
     out = ['ok\t' + ord.length];
-    for (i = 0; i < ord.length; i++) { t = th[ord[i]]; var tu = U.byUid[t.uid]; out.push([t.uid, tu && tu.hash ? tu.nick : t.nick, t.unread, t.total, t.ts, t.who, t.text, tu && tu.hash ? 1 : 0].join('\t')); }
+    for (i = 0; i < ord.length; i++) { t = th[ord[i]]; var tu = U.byUid[t.uid]; out.push([t.uid, t.uid === '*' ? 'Всем игрокам' : (tu && tu.hash ? tu.nick : t.nick), t.unread, t.total, t.ts, t.who, t.text, tu && tu.hash ? 1 : 0].join('\t')); }
     return out.join('\n');
   }
+  if (cmd === 'sayall') {            // V0.7: сообщение от поддержки всем игрокам сразу (a2 — текст)
+    var bt = cleanMsg_(a2);
+    if (!bt) return 'err\tformat';
+    var bs = supSheet_(), bv = rows_(bs, 1), bid = 0;
+    for (i = 0; i < bv.length; i++) bid = Math.max(bid, Number(bv[i][0]) || 0);
+    bs.appendRow([bid + 1, '*', '', 'a', 't:' + bt, new Date(), 'x', '']);
+    setStamp_('BC_LAST', bid + 1);
+    return 'ok\t' + (bid + 1);
+  }
   if (cmd === 'thread' || cmd === 'reply' || cmd === 'delthread') {
-    if (!/^[1-9]\d{0,9}$/.test(a1)) return 'err\tformat';
+    if (!/^[1-9]\d{0,9}$/.test(a1) && !(a1 === '*' && cmd !== 'reply')) return 'err\tformat';
     var ss = supSheet_(), sv = rows_(ss, 7), maxId = 0;
     if (cmd === 'reply') {
       var txt = cleanMsg_(a2);
@@ -823,7 +944,85 @@ function admRun_(cmd, a1, a2, props) {
     bump_();
     return 'ok';
   }
+  if (cmd === 'pollnew') {           // V0.7: a1 — «сколько вариантов можно выбрать;сколько часов;видны ли итоги до конца (1/0)», a2 — «вопрос|вариант|вариант…»
+    var pa = String(a1).split(';'), pt = String(a2).split('|'), pq = cleanPoll_(pt[0], 120), po = [];
+    for (i = 1; i < pt.length; i++) { var pc1 = cleanPoll_(pt[i], 40); if (pc1) po.push(pc1); }
+    var pmax = parseInt(pa[0], 10) || 0, phours = parseFloat(pa[1]) || 0;
+    if (!pq || po.length < 2 || po.length > POLL_OPTS || pmax < 1 || pmax > po.length || !(phours >= 0.01 && phours <= 24 * 366)) return 'err\tformat';
+    var ps = pollSheet_(), pall = pollRows_(), pid = 0, pnow = new Date(), pnowS = Math.floor(pnow.getTime() / 1000);
+    for (i = 0; i < pall.length; i++) { pid = Math.max(pid, pall[i].id); if (pall[i].end > pnowS) ps.getRange(pall[i].row, 6).setValue(pnow); }      // прежнее голосование на этом заканчивается
+    ps.appendRow([pid + 1, 't:' + pq, 't:' + po.join('\n'), pmax, pnow, new Date(pnow.getTime() + Math.round(phours * 3600000)), pa[2] === '1' ? 1 : 0]);
+    setStamp_('POLL_STAMP', pnowS);
+    return 'ok\t' + (pid + 1);
+  }
+  if (cmd === 'pollend' || cmd === 'polldel') {      // закончить голосование сейчас / удалить его вместе с голосами
+    var qs = pollSheet_(), qall = pollRows_(), qid = parseInt(a1, 10) || 0, qp = null, qnow = new Date();
+    for (i = 0; i < qall.length; i++) if (qall[i].id === qid) qp = qall[i];
+    if (!qp) return 'err\tnot found';
+    if (cmd === 'pollend') { if (qp.end > Math.floor(qnow.getTime() / 1000)) qs.getRange(qp.row, 6).setValue(qnow); }
+    else { qs.deleteRow(qp.row); delRows_(voteSheet_(), 2, String(qid)); }
+    CacheService.getScriptCache().remove('pc:' + qid);
+    setStamp_('POLL_STAMP', Math.floor(qnow.getTime() / 1000));
+    return 'ok';
+  }
+  if (cmd === 'polls') {             // все голосования, новые сверху: номер, начало, конец, закончено ли, сколько можно выбрать, видны ли итоги, проголосовало, вопрос, потом «вариант, голоса» по кругу
+    var rall = pollRows_(), rnow = Math.floor(Date.now() / 1000);
+    rall.sort(function (a, b) { return b.id - a.id; });
+    out = ['ok\t' + rall.length];
+    for (i = 0; i < rall.length; i++) {
+      var rp = rall[i], rc = pollCounts_(rp), rl = [rp.id, rp.start, rp.end, rnow >= rp.end ? 1 : 0, rp.max, rp.live ? 1 : 0, rc.n, rp.q];
+      for (var rk = 0; rk < rp.opts.length; rk++) { rl.push(rp.opts[rk]); rl.push(rc.c[rk]); }
+      out.push(rl.join('\t'));
+    }
+    return out.join('\n');
+  }
+  if (cmd === 'pollvotes') {         // кто как проголосовал: номер игрока, ник, выбор, когда
+    var wid = parseInt(a1, 10) || 0, wv = rows_(voteSheet_(), 6);
+    out = [];
+    for (i = 0; i < wv.length; i++) if (Number(wv[i][1]) === wid) out.push([String(wv[i][2]), showNick_(U, String(wv[i][2]), wv[i][3]), String(wv[i][4]), ts_(wv[i][5])].join('\t'));
+    return 'ok\t' + out.length + (out.length ? '\n' + out.join('\n') : '');
+  }
+  if (cmd === 'lvlget' || cmd === 'lvlname' || cmd === 'lvlbg' || cmd === 'lvlplays' || cmd === 'lvldel' || cmd === 'lvlset') {      // V0.7: правка уровня игрока (a1 — номер уровня)
+    var es = lvlSheet_(), eid = parseInt(a1, 10) || 0, er = findLevelRow_(es, eid);
+    if (!er) return 'err\tnot found';
+    var ev = es.getRange(er, 1, 1, 11).getValues()[0];
+    if (cmd === 'lvlget') return ['ok', eid, String(ev[3]), showNick_(U, String(ev[1]), ev[2]), String(ev[9]), String(ev[10]), Number(ev[6]) || 0, String(ev[8]) !== '' ? 1 : 0].join('\t');      // без счётчика «сыграно» и даже если уровень скрыт
+    if (cmd === 'lvlname') { var en = cleanName_(a2); if (en === null) return 'err\tname'; es.getRange(er, 4).setValue(en); }
+    else if (cmd === 'lvlbg') {      // другая локация для фона
+      var eb = parseInt(a2, 10), ed = String(ev[9]).split(';');
+      if (!(eb >= 0 && eb <= 9) || ed.length < 3) return 'err\tformat';
+      ed[1] = String(eb); es.getRange(er, 6).setValue(eb); es.getRange(er, 10).setValue(ed.join(';'));
+    }
+    else if (cmd === 'lvlplays') { var ep = parseInt(a2, 10); if (!(ep >= 0 && ep <= 99999999)) return 'err\tformat'; es.getRange(er, 7).setValue(ep); }
+    else if (cmd === 'lvldel') { es.deleteRow(er); delRows_(recSheet_(), 1, 'u' + eid); }
+    else {                           // lvlset: a2 — «уровень~запись прохождения»; рекорды прежнего уровня стираются, первым в таблице снова стоит автор
+      var ex = String(a2).split('~'), edata = ex[0] || '', erep = ex[1] || '', einfo = replayInfo_(erep);
+      if (edata.length > 4000 || !/^1;\d{1,2}(;\d{1,2}(,-?\d{1,6}){2,7}){2,48}$/.test(edata) || !einfo) return 'err\tdata';
+      var eo = edata.split(';').slice(2), ec = {};
+      for (i = 0; i < eo.length; i++) { var et = parseInt(eo[i], 10); ec[et] = (ec[et] || 0) + 1; }
+      if (ec[1] !== 1 || ec[8] !== 1 || (ec[4] || 0) > 10 || einfo.stars > (ec[4] || 0)) return 'err\tdata';
+      es.getRange(er, 5, 1, 2).setValues([[ec[4] || 0, parseInt(edata.split(';')[1], 10) % 10]]);
+      es.getRange(er, 10, 1, 2).setValues([[edata, erep]]);
+      delRows_(recSheet_(), 1, 'u' + eid);
+      recSheet_().appendRow(['u' + eid, String(ev[1]), String(ev[2]), einfo.stars, einfo.ticks, erep, new Date()]);
+    }
+    bump_();
+    return 'ok';
+  }
   if (!/^[1-9]\d{0,9}$/.test(a1)) return 'err\tformat';
+  if (cmd === 'gift') {              // V0.7: подарок игроку (a2 — данные, их пишет админка); у гостя без аккаунта подарков нет
+    if (!u || !u.hash) return 'err\tnot found';
+    if (!/^[0-9a-z|.\-]{0,300}$/.test(a2)) return 'err\tformat';
+    if (String(sh.getRange(1, 18).getValue()) === '') sh.getRange(1, 18).setValue('gift');      // таблица от прошлой версии: подписать новый столбец
+    var gn = giftOf_(u).n + 1;
+    sh.getRange(u.row, 18).setValue(gn + '|' + a2);
+    return 'ok\t' + gn;
+  }
+  if (cmd === 'peek') {              // V0.7: что хранится у игрока — прогресс, дом, подарок (чтобы админка могла посчитать его чекушки)
+    if (!u || !u.hash) return 'err\tnot found';
+    var ks = saveSheet_(), kr = findRow_(ks, 1, a1), kv = kr ? ks.getRange(kr, 1, 1, 6).getValues()[0] : ['', 0, '', '', 0, ''], kg = giftOf_(u);
+    return ['ok', Number(kv[1]) || 0, String(kv[3]), Number(kv[4]) || 0, String(kv[5]), kg.n, kg.data].join('\t');
+  }
   if (cmd === 'ban' || cmd === 'unban') {
     var mark = cmd === 'ban' ? 'x' : '', note = cmd === 'ban' ? String(a2).substr(0, 200) : '';
     if (u) sh.getRange(u.row, 12, 1, 2).setValues([[mark, note]]);
@@ -843,7 +1042,7 @@ function admRun_(cmd, a1, a2, props) {
   }
   if (cmd === 'del') {               // удалить игрока совсем: аккаунт, рекорды, уровни, сохранение, переписку с поддержкой
     var n = delRows_(recSheet_(), 2, a1) + delRows_(lvlSheet_(), 2, a1);
-    delRows_(saveSheet_(), 1, a1); delRows_(supSheet_(), 2, a1);
+    delRows_(saveSheet_(), 1, a1); delRows_(supSheet_(), 2, a1); delRows_(voteSheet_(), 3, a1);
     if (u) sh.deleteRow(u.row);
     CacheService.getScriptCache().remove('on:' + a1);
     bump_();
