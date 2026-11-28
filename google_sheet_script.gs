@@ -16,6 +16,9 @@
  * на листе «saves» (столбцы «rev6», «data6»). Новые столбцы скрипт добавляет сам.
  * С версии 0.7: голосования (листы «polls» и «votes»), подарки создателя игры (столбец «gift» на листе «users»),
  * сообщения «всем игрокам» (на листе «support», номер игрока «*») и правка чужих уровней из админки.
+ * С версии 0.8: один аккаунт — одно и то же на всех устройствах. В ответе «я здесь» игра получает номера сохранений аккаунта
+ * и сама подгружает новое, если играли на другом устройстве; новые части сохранения (адвент-календарь, вторая глава,
+ * свои скины Мела) не пропадают, если их перезаписала старая версия игры. Новых листов и столбцов нет.
  *   • Пароли игроков в таблицу не попадают: игра присылает только их SHA-256, а на листе «users»
  *     хранится хеш от этого хеша с «солью». Узнать пароль по таблице нельзя.
  *   • Админка (MelNyamAdmin.exe) работает только с паролем админки. Его создаёт функция
@@ -28,7 +31,8 @@
  *   • чтобы заблокировать игрока, впиши любой символ в столбец «banned» на листе «users».
  */
 var SALT = 'mel-nyam/v2/4eKywka';   // тот же, что в игре (src/g_online.inc)
-var PROTO = 7;                      // что умеет этот скрипт: 2 — рекорды и уровни (V0.2, V0.3), 4 — ещё и аккаунты (V0.4), 5 — сохранения, поддержка, значки (V0.5)
+var PROTO = 8;                      // что умеет этот скрипт: 2 — рекорды и уровни (V0.2, V0.3), 4 — ещё и аккаунты (V0.4), 5 — сохранения, поддержка, значки (V0.5)
+var KEEP_TAGS = 'vgyj';                // V0.8: части сохранения, которых не знают игры до 0.8: если старая игра прислала сохранение без них, они остаются, как были
 var SAVE_MAX = 6000;                // самое длинное сохранение игрока, символов
 var HOME_MAX = 3000;                // самое длинное сохранение дома и говорящего Мела (V0.6), символов
 var CITY_PAGE = 400;                // сколько домов города отдаётся за один запрос
@@ -518,7 +522,25 @@ function hb_(p) {                    // a=hb, u — номер игрока, t �
     } catch (e) {}
   }
   // время, непрочитанные ответы поддержки, значок; V0.7: номер подарка создателя, номер последнего сообщения «всем игрокам», метка голосования
-  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0) + '\t' + (nick ? giftOf_(u).n : 0) + '\t' + stamp_('BC_LAST') + '\t' + stamp_('POLL_STAMP');
+  // V0.8: номера сохранений аккаунта (прогресс и дом): игра на другом устройстве видит, что они выросли, и загружает новое
+  var rv = nick ? revs_(uid) : ['0', '0'];
+  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0) + '\t' + (nick ? giftOf_(u).n : 0) + '\t' + stamp_('BC_LAST') + '\t' + stamp_('POLL_STAMP') + '\t' + rv[0] + '\t' + rv[1];
+}
+function revs_(uid) {                // номера сохранений аккаунта: [прогресс, дом]. Лежат в кеше, чтобы отклик «я здесь» не читал лист «saves» каждый раз
+  var cache = CacheService.getScriptCache(), v = cache.get('rv:' + uid);
+  if (v === null || v === undefined || v === '') {
+    var r = [0, 0];
+    try { var sh = saveSheet_(), row = findRow_(sh, 1, uid); if (row) { var x = sh.getRange(row, 1, 1, 5).getValues()[0]; r = [Number(x[1]) || 0, Number(x[4]) || 0]; } } catch (e) {}
+    v = r.join('|'); cache.put('rv:' + uid, v, 21600);
+  }
+  return String(v).split('|');
+}
+function revsForget_(uid) { CacheService.getScriptCache().remove('rv:' + uid); }      // сохранение изменилось: номера прочитаются с листа заново
+function keepTags_(oldData, newData) {      // V0.8: части из KEEP_TAGS, которые были в таблице и которых нет в присланном сохранении, дописываются в его конец
+  var o = String(oldData || '').split('|'), n = String(newData || ''), have = {}, parts = n.split('|'), add = '';
+  for (var i = 1; i < parts.length; i++) if (parts[i]) have[parts[i].charAt(0)] = 1;
+  for (var j = 1; j < o.length; j++) { var t = o[j].charAt(0); if (t && KEEP_TAGS.indexOf(t) >= 0 && !have[t]) { add += '|' + o[j]; have[t] = 1; } }
+  return n + add;
 }
 
 /* ---------------------------------------------------------------- V0.5: прогресс в аккаунте */
@@ -544,10 +566,11 @@ function save_(f) {                  // save, uid, ключ, номер сохр
     var U = users_(userSheet_());
     if (!auth_(U, uid, f[2])) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
     var sh = saveSheet_(), row = findRow_(sh, 1, uid), now = new Date();
-    if (!row) { sh.appendRow([uid, 1, now, data]); return 'ok\t1'; }
+    if (!row) { sh.appendRow([uid, 1, now, data]); revsForget_(uid); return 'ok\t1'; }
     var v = sh.getRange(row, 1, 1, 4).getValues()[0], rev = Number(v[1]) || 0;
     if (rev !== base) return 'err\tconflict\t' + rev + '\t' + String(v[3]);
-    sh.getRange(row, 2, 1, 3).setValues([[rev + 1, now, data]]);
+    data = keepTags_(v[3], data); if (data.length > SAVE_MAX + 2000) return 'err\tformat';
+    sh.getRange(row, 2, 1, 3).setValues([[rev + 1, now, data]]); revsForget_(uid);
     return 'ok\t' + (rev + 1);
   } finally { lock.releaseLock(); }
 }
@@ -639,8 +662,10 @@ function save6_(f) {                 // save6, uid, ключ, номер сох�
     else {
       var v = sh.getRange(row, 1, 1, 6).getValues()[0], rev = Number(v[4]) || 0;
       if (rev !== base) return 'err\tconflict\t' + rev + '\t' + String(v[5]);
+      data = keepTags_(v[5], data);
       sh.getRange(row, 5, 1, 2).setValues([[rev + 1, data]]);
     }
+    revsForget_(uid);
     if (u.look !== look) us.getRange(u.row, 16).setValue(look);                       // дом на карте города выглядит по-новому (карта обновится в течение минуты)
     return 'ok\t' + (row ? rev + 1 : 1);
   } finally { lock.releaseLock(); }
@@ -1042,7 +1067,7 @@ function admRun_(cmd, a1, a2, props) {
   }
   if (cmd === 'del') {               // удалить игрока совсем: аккаунт, рекорды, уровни, сохранение, переписку с поддержкой
     var n = delRows_(recSheet_(), 2, a1) + delRows_(lvlSheet_(), 2, a1);
-    delRows_(saveSheet_(), 1, a1); delRows_(supSheet_(), 2, a1); delRows_(voteSheet_(), 3, a1);
+    delRows_(saveSheet_(), 1, a1); delRows_(supSheet_(), 2, a1); delRows_(voteSheet_(), 3, a1); revsForget_(a1);
     if (u) sh.deleteRow(u.row);
     CacheService.getScriptCache().remove('on:' + a1);
     bump_();
@@ -1052,6 +1077,7 @@ function admRun_(cmd, a1, a2, props) {
     if (!u || !u.hash) return 'err\tnone';
     var hs = saveSheet_(), hr = findRow_(hs, 1, a1);
     if (hr) hs.getRange(hr, 5, 1, 2).setValues([[(Number(hs.getRange(hr, 5).getValue()) || 0) + 1, '']]);
+    revsForget_(a1);
     sh.getRange(u.row, 16).setValue('');
     bump_();
     return 'ok\t' + (hr ? 1 : 0);

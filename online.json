@@ -1,13 +1,13 @@
 {
  "api": "https://script.google.com/macros/s/AKfycbyb8k1KfI-1nc3Rod09Cc0W3NC77h_D_49Ub2DzqWqFC0pxhxUBZf5N1A05PTmtXq0TlQ/exec",
  "donate": "https://pay.cloudtips.ru/p/f90f0bc5",
- "ver": 700,
- "vname": "0.7",
+ "ver": 800,
+ "vname": "0.8",
  "html": "MelNyam.html",
  "exe": "MelNyam.exe",
- "exe_size": 15586304,
- "exe_sha": "c362f044bae066433ea6943c05bfbe9116999bfdae37aa72d88876ed913a1053",
+ "exe_size": 16073728,
+ "exe_sha": "5796ed51c116493c0e0dfaefefa12e8063b15364c0f4b3aaa07b5b2d828289e9",
  "apk": "MelNyam.apk",
- "apk_size": 14628786,
- "apk_sha": "193ab3fc0fe13f2b7e507a60aa1fed40cd39588b5b4ce2a3be4052d62b222ac7"
+ "apk_size": 15108018,
+ "apk_sha": "005ce813dfb11dd11c5a4cd9e992662fd482662b80182f4b0647e349915c362a"
 }
