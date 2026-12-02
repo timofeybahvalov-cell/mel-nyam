@@ -31,8 +31,8 @@
  *   • чтобы заблокировать игрока, впиши любой символ в столбец «banned» на листе «users».
  */
 var SALT = 'mel-nyam/v2/4eKywka';   // тот же, что в игре (src/g_online.inc)
-var PROTO = 8;                      // что умеет этот скрипт: 2 — рекорды и уровни (V0.2, V0.3), 4 — ещё и аккаунты (V0.4), 5 — сохранения, поддержка, значки (V0.5)
-var KEEP_TAGS = 'vgyj';                // V0.8: части сохранения, которых не знают игры до 0.8: если старая игра прислала сохранение без них, они остаются, как были
+var PROTO = 9;                      // что умеет скрипт: игра узнаёт это по ответу на a=ping (9 — версия 0.9)
+var KEEP_TAGS = 'vgyjn';                // V0.8: части сохранения, которых не знают игры до 0.8: если старая игра прислала сохранение без них, они остаются, как были
 var SAVE_MAX = 6000;                // самое длинное сохранение игрока, символов
 var HOME_MAX = 3000;                // самое длинное сохранение дома и говорящего Мела (V0.6), символов
 var CITY_PAGE = 400;                // сколько домов города отдаётся за один запрос
@@ -44,7 +44,7 @@ var MSG_LEN = 300;                  // самое длинное сообщен�
 var MSG_PER_MIN = 4;                // сообщений в поддержку от одного игрока за минуту
 var MSG_PER_6H = 40;                // ...и за шесть часов
 var BADGES = 3;                     // значки: 1 — создатель игры, 2 — модератор, 3 — друг игры
-var MAX_TOKENS = 5;                 // на скольких устройствах можно быть в аккаунте одновременно
+var MAX_TOKENS = 12;                // на скольких устройствах можно быть в аккаунте одновременно (V0.9: было 5; ключ, которым пользуются, больше не вытесняется новыми входами)
 var REGS_PER_DAY = 300;             // сколько аккаунтов можно создать за сутки (защита от ботов)
 var ONLINE_SEC = 150;               // игрок считается «в сети», если его игра откликалась не раньше, чем столько секунд назад
 var TOP_N = 100;                    // сколько рекордов хранится на один уровень
@@ -199,7 +199,7 @@ function replayInfo_(rep) {          // «тики_звёзды_шестнадц
   return { ticks: ticks, stars: stars };
 }
 function better_(s1, t1, s2, t2) { return s1 > s2 || (s1 === s2 && t1 < t2); }
-function levelOk_(level) { return /^(b\d\d-[0-9a-f]{4}|u\d{1,9})$/.test(level); }
+function levelOk_(level) { return /^(b\d\d-[0-9a-f]{4}|k\d\d-[0-9a-f]{4}|u\d{1,9})$/.test(level); }      // b: уровни главы 1, u: уровни игроков, k (V0.9): уровни главы 2 (локация и уровень)
 function findLevelRow_(sh, id) {     // номер строки уровня игрока на листе или 0
   var n = sh.getLastRow() - 1;
   if (n < 1) return 0;
@@ -247,12 +247,13 @@ function sub_(f, v4) {               // sub, уровень, uid, ник, звё
   if ((v4 ? sig_(['sub2', level, uid, rep, '']) : sig_([level, uid, f[3], rep, ''])) !== f[7]) return 'err\tsig';
   var U = usersSafe_();
   if (isBanned_(U, uid)) return 'err\tban';
-  if (v4) { var acc = auth_(U, uid, f[3]); if (!acc) return 'err\tauth'; nick = acc.nick; }
+  if (v4) { var acc = auth_(U, uid, f[3]); if (!acc) return U.bad ? 'err\tbusy' : 'err\tauth'; nick = acc.nick; }
   else { if (U.byUid[uid] && U.byUid[uid].hash) return 'err\tauth'; nick = legacyNick_(U, f[3]); }      // у аккаунта есть пароль: старая игра от его имени писать не может
   var info = replayInfo_(rep);
   if (!info || info.ticks !== ticks || info.stars !== stars) return 'err\treplay';
   var maxStars = 3;
   if (level.charAt(0) === 'b') { if (parseInt(level.substr(1, 2), 10) >= EXAM_FROM) maxStars = 10; }
+  else if (level.charAt(0) === 'k') maxStars = 5;                                      // V0.9: глава 2: на каждом уровне пять звёзд
   else {
     var ls = lvlSheet_(), lr = findLevelRow_(ls, parseInt(level.substr(1), 10));
     if (!lr) return 'err\tno level';
@@ -316,7 +317,7 @@ function pub_(f, v4) {               // pub, uid, ник, название, ур
   if (sig_([v4 ? 'pub2' : 'pub', uid, f[3], data, rep]) !== f[6]) return 'err\tsig';
   var U = usersSafe_();
   if (isBanned_(U, uid)) return 'err\tban';
-  if (v4) { var acc = auth_(U, uid, f[2]); if (!acc) return 'err\tauth'; nick = acc.nick; }
+  if (v4) { var acc = auth_(U, uid, f[2]); if (!acc) return U.bad ? 'err\tbusy' : 'err\tauth'; nick = acc.nick; }
   else { if (U.byUid[uid] && U.byUid[uid].hash) return 'err\tauth'; nick = legacyNick_(U, f[2]); }
   if (name === null) return 'err\tname';
   if (data.length > 4000 || !/^1;\d{1,2}(;\d{1,2}(,-?\d{1,6}){2,7}){2,48}$/.test(data)) return 'err\tdata';
@@ -383,8 +384,12 @@ function users_(sh) {
   return U;
 }
 function usersSafe_() {              // для старых команд: если с листом «users» что-то не так, рекорды всё равно работают
-  try { return users_(userSheet_()); } catch (e) { return { byUid: {}, byKey: {}, list: [] }; }
+  // V0.9: лист иногда не читается с первого раза (Google отвечает ошибкой, когда запросов много). Раньше пустой список игроков превращался в ответ
+  // «неверный ключ», и игра молча выходила из аккаунта. Теперь: вторая попытка, а если и она не удалась — ответ «busy» (игра просто спросит позже).
+  for (var k = 0; k < 2; k++) { try { return users_(userSheet_()); } catch (e) { if (!k) Utilities.sleep(250); } }
+  return { byUid: {}, byKey: {}, list: [], bad: 1 };
 }
+function noAuth_(U, uid) { return U.bad ? 'err\tbusy' : (isBanned_(U, uid) ? 'err\tban' : 'err\tauth'); }
 function isBanned_(U, uid) { var u = U.byUid[String(uid)]; return !!(u && u.banned); }
 function badge_(U, uid) { var u = U.byUid[String(uid)]; return u && u.hash && u.badge > 0 && u.badge <= BADGES ? u.badge : 0; }      // значок есть только у аккаунта
 function legacyNick_(U, nick) {      // ник игрока без аккаунта: чужой ник с паролем занять нельзя
@@ -457,7 +462,7 @@ function ren_(f) {                   // ren, uid, ключ, новый ник, �
   lock.waitLock(20000);
   try {
     var sh = userSheet_(), U = users_(sh), u = auth_(U, uid, f[2]), key = nickKey_(nick);
-    if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+    if (!u) return noAuth_(U, uid);
     if (U.byKey[key] && U.byKey[key].uid !== u.uid) return 'err\ttaken';
     sh.getRange(u.row, 2, 1, 2).setValues([[nick, key]]);
     bump_();
@@ -494,7 +499,7 @@ function out_(f) {                   // out, uid, ключ, подпись: эт
 }
 function mine_(uid, token) {         // прогресс игрока по встроенным уровням: уровень, звёзды, тики
   var U = usersSafe_();
-  if (!auth_(U, uid, token)) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  if (!auth_(U, uid, token)) return noAuth_(U, uid);
   var all = rows_(recSheet_(), 5), out = [];
   for (var i = 0; i < all.length; i++) {
     var level = String(all[i][0]);
@@ -505,26 +510,35 @@ function mine_(uid, token) {         // прогресс игрока по вс�
 }
 
 /* ---------------------------------------------------------------- V0.4: кто в сети */
-function hb_(p) {                    // a=hb, u — номер игрока, t — ключ (если есть аккаунт), w — где он сейчас, v — версия игры, p — платформа
-  var uid = String(p.u || ''), w = String(p.w || '').replace(/[^0-9a-z]/g, '').substr(0, 12), v = parseInt(p.v, 10) || 0, pf = parseInt(p.p, 10) || 0, t = String(p.t || '');
+function hb_(p) {                    // a=hb, u — номер игрока, t — ключ (если есть аккаунт), w — где он сейчас, v — версия игры, p — платформа, g — номер подарка, который игра уже получила (V0.9)
+  var uid = String(p.u || ''), w = String(p.w || '').replace(/[^0-9a-z]/g, '').substr(0, 12), v = parseInt(p.v, 10) || 0, pf = parseInt(p.p, 10) || 0, t = String(p.t || ''), g = parseInt(p.g, 10) || 0;
   if (!/^[1-9]\d{0,9}$/.test(uid)) return 'err\tformat';
   var cache = CacheService.getScriptCache(), U = usersSafe_(), u = U.byUid[uid], nick = '', now = Math.floor(Date.now() / 1000);
   if (u && u.banned) return 'err\tban';
-  if (t) { if (!auth_(U, uid, t)) return 'err\tauth'; nick = u.nick; }
-  cache.put('on:' + uid, [now, nick, w, v, pf].join('|'), 300);
+  if (t) { if (U.bad) return 'err\tbusy'; if (!auth_(U, uid, t)) return 'err\tauth'; nick = u.nick; }
+  // V0.9: «сейчас играют» — по устройствам (номер игрока и платформа): телефон и компьютер одного аккаунта видны оба.
+  // В записи: время, ник (пусто — игра прислала отклик без ключа аккаунта, то есть на этом устройстве игрок НЕ в аккаунте), где, версия, платформа, номер полученного подарка
+  var dev = uid + '.' + (pf >= 0 && pf < 10 ? pf : 0);
+  cache.put('on:' + dev, [now, nick, w, v, pf, g].join('|'), 300);
   var idx = cache.get('online') || '', list = idx ? idx.split(',') : [];
-  if (list.indexOf(uid) < 0) { list.push(uid); if (list.length > 4000) list = list.slice(-4000); cache.put('online', list.join(','), 21600); }
-  if (nick && !cache.get('ls:' + uid)) {                                              // на листе «users» время обновляется не чаще раза в 5 минут
-    cache.put('ls:' + uid, '1', 300);
+  if (list.indexOf(dev) < 0) { list.push(dev); if (list.length > 4000) list = list.slice(-4000); cache.put('online', list.join(','), 21600); }
+  if (nick) cache.put('ga:' + dev, g + '|' + now + '|' + v, 21600);                   // какой подарок дошёл до этого устройства: это видит админка
+  if (nick && !cache.get('ls:' + dev)) {                                              // на листе «users» время обновляется не чаще раза в 5 минут
+    cache.put('ls:' + dev, '1', 300);
     try {
       var sh = userSheet_();
-      if (String(sh.getRange(u.row, 1).getValue()) === uid) sh.getRange(u.row, 8, 1, 4).setValues([[new Date(), w, v, pf]]);
+      if (String(sh.getRange(u.row, 1).getValue()) === uid) {
+        sh.getRange(u.row, 8, 1, 4).setValues([[new Date(), w, v, pf]]);
+        var th = tokHash_(t), ti = u.tokens.indexOf(th);                              // ключ, которым пользуются, уходит в конец списка: вытесняются только давно забытые
+        if (ti >= 0 && ti < u.tokens.length - 1 && !cache.get('tk:' + th)) { u.tokens.splice(ti, 1); u.tokens.push(th); sh.getRange(u.row, 6).setValue(u.tokens.join(',')); }
+        cache.put('tk:' + th, '1', 21600);
+      }
     } catch (e) {}
   }
   // время, непрочитанные ответы поддержки, значок; V0.7: номер подарка создателя, номер последнего сообщения «всем игрокам», метка голосования
   // V0.8: номера сохранений аккаунта (прогресс и дом): игра на другом устройстве видит, что они выросли, и загружает новое
   var rv = nick ? revs_(uid) : ['0', '0'];
-  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0) + '\t' + (nick ? giftOf_(u).n : 0) + '\t' + stamp_('BC_LAST') + '\t' + stamp_('POLL_STAMP') + '\t' + rv[0] + '\t' + rv[1];
+  return 'ok\t' + now + '\t' + (parseInt(cache.get('su:' + uid), 10) || 0) + '\t' + (nick ? badge_(U, uid) : 0) + '\t' + (nick ? giftOf_(u).n : 0) + '\t' + stamp_('BC_LAST') + '\t' + stamp_('POLL_STAMP') + '\t' + rv[0] + '\t' + rv[1] + '\t' + stamp_('SCALE_SUM');      // V1.0: + общая шкала чекушек
 }
 function revs_(uid) {                // номера сохранений аккаунта: [прогресс, дом]. Лежат в кеше, чтобы отклик «я здесь» не читал лист «saves» каждый раз
   var cache = CacheService.getScriptCache(), v = cache.get('rv:' + uid);
@@ -549,11 +563,26 @@ function keepTags_(oldData, newData) {      // V0.8: части из KEEP_TAGS, 
    игра получает «conflict» вместе с тем, что лежит в таблице, складывает оба сохранения и присылает снова. */
 function load_(uid, token) {
   var U = usersSafe_();
-  if (!auth_(U, uid, token)) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  if (!auth_(U, uid, token)) return noAuth_(U, uid);
   var sh = saveSheet_(), row = findRow_(sh, 1, uid);
   if (!row) return 'ok\t0\t';
   var v = sh.getRange(row, 1, 1, 4).getValues()[0];
   return 'ok\t' + (Number(v[1]) || 0) + '\t' + String(v[3]);
+}
+/* V1.0: общая шкала чекушек (до 31 декабря 2026 по Москве). Игра каждого аккаунта пишет в строке сохранения, в теге «n», тринадцатым числом,
+   сколько чекушек этот игрок заработал с начала шкалы. При сохранении скрипт прибавляет к общей сумме то, на сколько это число выросло
+   (не больше SCALE_STEP за одно сохранение). Сумма лежит в свойстве скрипта SCALE_SUM; игра узнаёт её из ответа «я здесь» (hb).
+   Поправить сумму руками: Настройки проекта → Свойства скрипта → SCALE_SUM (игры увидят новое число в течение шести часов). */
+var SCALE_END = Date.UTC(2026, 11, 31, 21, 0, 0), SCALE_STEP = 5000;      // 1 января 2027, 00:00 по Москве
+function scaleQ_(data) {
+  var m = /\|n([0-9.]*)/.exec(String(data || '')); if (!m) return 0;
+  var a = m[1].split('.'); return a.length > 12 ? (parseInt(a[12], 10) || 0) : 0;
+}
+function scaleAdd_(oldData, newData) {
+  if (Date.now() >= SCALE_END) return;
+  var d = scaleQ_(newData) - scaleQ_(oldData); if (d <= 0) return;
+  if (d > SCALE_STEP) d = SCALE_STEP;
+  setStamp_('SCALE_SUM', (parseInt(stamp_('SCALE_SUM'), 10) || 0) + d);
 }
 function save_(f) {                  // save, uid, ключ, номер сохранения, которое игра видела, данные, подпись
   if (f.length < 6) return 'err\tformat';
@@ -564,19 +593,20 @@ function save_(f) {                  // save, uid, ключ, номер сохр
   lock.waitLock(20000);
   try {
     var U = users_(userSheet_());
-    if (!auth_(U, uid, f[2])) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+    if (!auth_(U, uid, f[2])) return noAuth_(U, uid);
     var sh = saveSheet_(), row = findRow_(sh, 1, uid), now = new Date();
-    if (!row) { sh.appendRow([uid, 1, now, data]); revsForget_(uid); return 'ok\t1'; }
+    if (!row) { sh.appendRow([uid, 1, now, data]); revsForget_(uid); scaleAdd_('', data); return 'ok\t1'; }
     var v = sh.getRange(row, 1, 1, 4).getValues()[0], rev = Number(v[1]) || 0;
     if (rev !== base) return 'err\tconflict\t' + rev + '\t' + String(v[3]);
     data = keepTags_(v[3], data); if (data.length > SAVE_MAX + 2000) return 'err\tformat';
     sh.getRange(row, 2, 1, 3).setValues([[rev + 1, now, data]]); revsForget_(uid);
+    scaleAdd_(String(v[3]), data);
     return 'ok\t' + (rev + 1);
   } finally { lock.releaseLock(); }
 }
 function mylv_(uid, token) {         // уровни, которые опубликовал этот игрок: номер, сколько раз сыграли, когда опубликован, скрыт ли
   var U = usersSafe_();
-  if (!auth_(U, uid, token)) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  if (!auth_(U, uid, token)) return noAuth_(U, uid);
   var all = rows_(lvlSheet_(), 9), out = [];
   for (var i = 0; i < all.length; i++) if (String(all[i][1]) === uid) out.push([Number(all[i][0]), Number(all[i][6]) || 0, ts_(all[i][7]), String(all[i][8]) !== '' ? 1 : 0].join('\t'));
   return 'ok\t' + out.length + (out.length ? '\n' + out.join('\n') : '');
@@ -641,7 +671,7 @@ function house_(n, vis) {            // a=house&n=участок&u=кто при
 }
 function load6_(uid, token) {        // свой дом: номер сохранения, участок, сколько было гостей, данные
   var us = userSheet_(), U = withPlots_(us), u = auth_(U, uid, token);
-  if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  if (!u) return noAuth_(U, uid);
   var sh = saveSheet_(), row = findRow_(sh, 1, uid);
   if (!row) return 'ok\t0\t' + u.plot + '\t' + u.visits + '\t';
   var v = sh.getRange(row, 1, 1, 6).getValues()[0];
@@ -656,7 +686,7 @@ function save6_(f) {                 // save6, uid, ключ, номер сох�
   lock.waitLock(20000);
   try {
     var us = userSheet_(), U = users_(us), u = auth_(U, uid, f[2]);
-    if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+    if (!u) return noAuth_(U, uid);
     var sh = saveSheet_(), row = findRow_(sh, 1, uid), now = new Date();
     if (!row) { sh.appendRow([uid, 0, now, '', 1, data]); }
     else {
@@ -701,7 +731,7 @@ function msg_(f) {                   // msg, uid, ключ, текст, верс
   try {
     var U = usersSafe_(), sh = supSheet_(), rows = rows_(sh, 8), who = supWho_(U, uid, f[2], rows);
     if (who === 'ban') return 'err\tban';
-    if (!who) return 'err\tauth';
+    if (!who) return U.bad ? 'err\tbusy' : 'err\tauth';
     if (rows.length >= 20000) return 'err\tfull';
     var id = 0, first = true, i;
     for (i = 0; i < rows.length; i++) { id = Math.max(id, Number(rows[i][0]) || 0); if (String(rows[i][1]) === uid) first = false; }
@@ -716,7 +746,7 @@ function chat_(uid, key, after, peek) {    // сообщения перепис�
   if (!/^[1-9]\d{0,9}$/.test(uid)) return 'err\tformat';
   var U = usersSafe_(), sh = supSheet_(), rows = rows_(sh, 8), who = supWho_(U, uid, key, rows), out = [], seen = [], i;
   if (who === 'ban') return 'err\tban';
-  if (!who) return 'err\tauth';
+  if (!who) return U.bad ? 'err\tbusy' : 'err\tauth';
   var bc = {}, bn = 0, nowS = Math.floor(Date.now() / 1000);                          // V0.7: последние сообщения «всем игрокам» видны в каждой переписке
   for (i = rows.length - 1; i >= 0 && bn < BC_KEEP; i--) if (String(rows[i][1]) === '*' && nowS - ts_(rows[i][5]) <= BC_DAYS * 86400) { bc[i] = 1; bn++; }
   for (i = 0; i < rows.length; i++) {
@@ -734,7 +764,7 @@ function chat_(uid, key, after, peek) {    // сообщения перепис�
   if (!peek) CacheService.getScriptCache().remove('su:' + uid);
   return 'ok\t' + out.length + (out.length ? '\n' + out.join('\n') : '');
 }
-function onlineNow_() {
+function onlineNow_() {              // V0.9: по устройствам: uid — номер игрока, signed — отклик пришёл с ключом аккаунта, gift — номер подарка, который есть у игры
   var cache = CacheService.getScriptCache(), idx = cache.get('online') || '', list = idx ? idx.split(',') : [], out = [], keep = [], now = Math.floor(Date.now() / 1000);
   var keys = [];
   for (var k = 0; k < list.length; k++) keys.push('on:' + list[k]);
@@ -744,10 +774,18 @@ function onlineNow_() {
     if (!s) continue;
     keep.push(list[i]);
     var f = s.split('|'), age = now - (parseInt(f[0], 10) || 0);
-    if (age <= ONLINE_SEC) out.push({ uid: list[i], nick: f[1] || '', where: f[2] || '', ver: f[3] || '0', pf: f[4] || '0', age: age });
+    if (age <= ONLINE_SEC) out.push({ uid: String(list[i]).split('.')[0], nick: f[1] || '', where: f[2] || '', ver: f[3] || '0', pf: f[4] || '0', age: age, signed: f[1] ? 1 : 0, gift: f[5] || '0' });
   }
   if (keep.length !== list.length) cache.put('online', keep.join(','), 21600);
   return out;
+}
+function onForget_(uid) { var c = CacheService.getScriptCache(), k = []; for (var i = 0; i < 10; i++) k.push('on:' + uid + '.' + i); c.removeAll(k); }
+function giftSeen_(uid) {            // что о подарке знают устройства игрока: «платформа,номер подарка,секунд назад,версия; ...» (за последние 6 часов)
+  var c = CacheService.getScriptCache(), k = [], out = [], now = Math.floor(Date.now() / 1000);
+  for (var i = 0; i < 10; i++) k.push('ga:' + uid + '.' + i);
+  var got = c.getAll(k);
+  for (i = 0; i < 10; i++) { var s = got['ga:' + uid + '.' + i]; if (s) { var f = s.split('|'); out.push([i, f[0], Math.max(0, now - (parseInt(f[1], 10) || 0)), f[2] || 0].join(',')); } }
+  return out.join(';');
 }
 
 /* ---------------------------------------------------------------- V0.7: метки, подарки, голосования */
@@ -770,7 +808,7 @@ function giftOf_(u) {
 }
 function gift_(uid, token) {         // a=gift&u=&t=: подарок своего аккаунта
   var U = usersSafe_(), u = auth_(U, uid, token);
-  if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+  if (!u) return noAuth_(U, uid);
   var g = giftOf_(u);
   return 'ok\t' + g.n + '\t' + g.data;
 }
@@ -833,7 +871,7 @@ function vote_(f) {                  // vote, uid, ключ, номер голо
   lock.waitLock(20000);
   try {
     var U = usersSafe_(), u = auth_(U, uid, f[2]);
-    if (!u) return isBanned_(U, uid) ? 'err\tban' : 'err\tauth';
+    if (!u) return noAuth_(U, uid);
     var p = pollNow_();
     if (!p || p.id !== pid) return 'err\tnone';
     if (p.over) return 'err\tover';
@@ -933,11 +971,15 @@ function admRun_(cmd, a1, a2, props) {
     if (out.length > 200) out = out.slice(-200);
     return 'ok\t' + out.length + (out.length ? '\n' + out.join('\n') : '');
   }
+  if (cmd === 'scale') {             // V1.0: общая шкала чекушек: a1 пусто — узнать сумму, a1 число — поставить её (игры увидят новое число при следующем «я здесь»)
+    if (a1 !== '') { var sv = parseInt(a1, 10); if (!(sv >= 0 && sv <= 2000000000)) return 'err\tformat'; setStamp_('SCALE_SUM', sv); }
+    return 'ok\t' + stamp_('SCALE_SUM');
+  }
   if (cmd === 'online') {
     var on = onlineNow_(); out = ['ok\t' + on.length];
     for (i = 0; i < on.length; i++) {
       var ou = U.byUid[on[i].uid];
-      out.push([on[i].uid, on[i].nick || (ou && ou.nick) || '', on[i].where, on[i].ver, on[i].pf, on[i].age, ou && ou.hash ? 1 : 0].join('\t'));
+      out.push([on[i].uid, on[i].nick || (ou && ou.nick) || '', on[i].where, on[i].ver, on[i].pf, on[i].age, ou && ou.hash ? 1 : 0, on[i].signed, on[i].gift].join('\t'));      // V0.9: + отклик с ключом аккаунта (1) или без (0), номер подарка у игры
     }
     return out.join('\n');
   }
@@ -1046,13 +1088,13 @@ function admRun_(cmd, a1, a2, props) {
   if (cmd === 'peek') {              // V0.7: что хранится у игрока — прогресс, дом, подарок (чтобы админка могла посчитать его чекушки)
     if (!u || !u.hash) return 'err\tnot found';
     var ks = saveSheet_(), kr = findRow_(ks, 1, a1), kv = kr ? ks.getRange(kr, 1, 1, 6).getValues()[0] : ['', 0, '', '', 0, ''], kg = giftOf_(u);
-    return ['ok', Number(kv[1]) || 0, String(kv[3]), Number(kv[4]) || 0, String(kv[5]), kg.n, kg.data].join('\t');
+    return ['ok', Number(kv[1]) || 0, String(kv[3]), Number(kv[4]) || 0, String(kv[5]), kg.n, kg.data, giftSeen_(a1), u.tokens.length, ts_(u.seen), u.ver, u.pf].join('\t');      // V0.9: + что знают устройства, сколько ключей, когда и откуда был последний отклик с ключом
   }
   if (cmd === 'ban' || cmd === 'unban') {
     var mark = cmd === 'ban' ? 'x' : '', note = cmd === 'ban' ? String(a2).substr(0, 200) : '';
     if (u) sh.getRange(u.row, 12, 1, 2).setValues([[mark, note]]);
     else if (cmd === 'ban') sh.appendRow([a1, '', '', '', '', '', new Date(), '', '', 0, '', mark, note]);       // игрок без аккаунта: строка только ради блокировки
-    CacheService.getScriptCache().remove('on:' + a1);
+    onForget_(a1);
     bump_();
     return 'ok';
   }
@@ -1069,7 +1111,7 @@ function admRun_(cmd, a1, a2, props) {
     var n = delRows_(recSheet_(), 2, a1) + delRows_(lvlSheet_(), 2, a1);
     delRows_(saveSheet_(), 1, a1); delRows_(supSheet_(), 2, a1); delRows_(voteSheet_(), 3, a1); revsForget_(a1);
     if (u) sh.deleteRow(u.row);
-    CacheService.getScriptCache().remove('on:' + a1);
+    onForget_(a1);
     bump_();
     return 'ok\t' + n + '\t' + (u ? 1 : 0);
   }
